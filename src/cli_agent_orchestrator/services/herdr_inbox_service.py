@@ -695,6 +695,39 @@ class HerdrInboxService:
             logger.warning("_label_still_live: could not query herdr (%s) — UNKNOWN", e)
             return None
 
+    def _workspace_still_live(self, session_name: str) -> Optional[bool]:
+        """Tri-state workspace-label liveness in herdr (for the workspace-kill guard).
+
+        Returns:
+            True  — the workspace label is present in a SUCCESSFUL `workspace list`.
+            False — the query SUCCEEDED and the label is genuinely absent.
+            None  — the query FAILED (non-zero exit / timeout / parse error):
+                    UNKNOWN. The caller must NOT kill on None — a read failure is
+                    never proof a workspace is gone. Mirrors _label_still_live and
+                    reconcile's own `not in live_workspace_labels` gate.
+        """
+        try:
+            result = subprocess.run(
+                ["herdr", "--session", self._herdr_session, "workspace", "list"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if result.returncode != 0:
+                logger.warning(
+                    "_workspace_still_live: herdr workspace list failed (rc=%s): %s — UNKNOWN",
+                    result.returncode,
+                    result.stderr.strip(),
+                )
+                return None
+            ws_data = json.loads(result.stdout)
+            workspaces = ws_data.get("result", {}).get("workspaces", [])
+            live_labels = {ws.get("label", "") for ws in workspaces}
+            return session_name in live_labels
+        except (subprocess.SubprocessError, json.JSONDecodeError, KeyError, OSError) as e:
+            logger.warning("_workspace_still_live: could not query herdr (%s) — UNKNOWN", e)
+            return None
+
     def _resolve_session_from_herdr(self, workspace_id: str) -> Optional[str]:
         """Resolve a workspace_id to its session name from live herdr state.
 
@@ -790,7 +823,29 @@ class HerdrInboxService:
                     )
                     return
 
-            # Remove from maps
+            # `live is False` here: the herdr query SUCCEEDED and the label is
+            # genuinely absent. That corroborates the close event — but a
+            # SUCCESSFUL `tab list` can still be PARTIAL under load (parsed OK yet
+            # missing a live label), the same risk the reconcile ghost-DB path is
+            # gated against. So route this teardown through the identical grace
+            # gate rather than deleting+killing on a single observation: a
+            # transient/partial read must never irreversibly destroy a terminal,
+            # on the lifecycle path exactly as on the reconcile path. The
+            # observation is shared (self._absent_count) with reconcile, so the
+            # event corroborates reconcile's own observations toward the same
+            # threshold; a genuinely-closed pane is reaped here or by the
+            # reconcile backstop once past the grace.
+            now = time.monotonic()
+            if not self._confirm_absent_or_defer(terminal_id, now, {}):
+                logger.info(
+                    "pane.closed: %s (pane=%s) label confirmed-gone but within grace — "
+                    "deferring teardown (reconcile backstop will reap past grace)",
+                    terminal_id,
+                    pane_id,
+                )
+                return
+
+            # Past grace — reap.
             self._pane_to_terminal.pop(pane_id, None)
             self._terminal_to_pane.pop(terminal_id, None)
             self._kiro_terminals.discard(terminal_id)
@@ -804,18 +859,38 @@ class HerdrInboxService:
 
             logger.info(f"pane.closed: cleaned up terminal {terminal_id} (pane={pane_id})")
 
-            # If session has no more terminals in our map, kill workspace
+            # If the session has no more terminals in our map, kill the workspace
+            # — but ONLY when herdr AUTHORITATIVELY confirms the workspace label is
+            # gone (mirrors reconcile's `session_name not in live_workspace_labels`
+            # guard). A live label means panes we don't track may still exist, and
+            # an UNKNOWN query is never grounds to kill. This stops the kill from
+            # cascading off a degraded read the way the ungated version did.
             remaining_in_session = [
                 t
                 for t in self._pane_to_terminal.values()
                 if (m := get_terminal_metadata(t)) and m.get("tmux_session") == session_name
             ]
             if session_name and not remaining_in_session:
-                try:
-                    get_backend().kill_session(session_name)
-                    logger.info(f"pane.closed: killed empty workspace {session_name}")
-                except Exception as e:
-                    logger.warning(f"pane.closed: failed to kill workspace {session_name}: {e}")
+                ws_live = self._workspace_still_live(session_name)
+                if ws_live is True:
+                    logger.info(
+                        "pane.closed: not killing workspace %s — still live in herdr",
+                        session_name,
+                    )
+                elif ws_live is None:
+                    logger.warning(
+                        "pane.closed: workspace %s liveness UNKNOWN — not killing on a "
+                        "read failure",
+                        session_name,
+                    )
+                else:
+                    try:
+                        get_backend().kill_session(session_name)
+                        logger.info(f"pane.closed: killed empty workspace {session_name}")
+                    except Exception as e:
+                        logger.warning(
+                            f"pane.closed: failed to kill workspace {session_name}: {e}"
+                        )
 
         elif event_type == "workspace.closed":
             workspace_id = data.get("workspace_id", "")
